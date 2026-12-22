@@ -445,7 +445,6 @@ class ComprehensionVisitor {
                                 size_t accu_slot)
       : visitor_(visitor),
         is_trivial_(is_trivial),
-        accu_init_extracted_(false),
         iter_slot_(iter_slot),
         iter2_slot_(iter2_slot),
         accu_slot_(accu_slot) {}
@@ -462,9 +461,16 @@ class ComprehensionVisitor {
   }
   void PostVisit(const cel::Expr* expr);
 
-  void MarkAccuInitExtracted() { accu_init_extracted_ = true; }
+  void MarkAccuInitExtracted() { accu_init_state_ = AccuInitState::kLazy; }
+  void MarkAccuInitInlined() { accu_init_state_ = AccuInitState::kInlined; }
 
  private:
+  enum class AccuInitState {
+    kEager,
+    kLazy,
+    kInlined,
+  };
+
   void PostVisitArgTrivial(cel::ComprehensionArg arg_num,
                            const cel::Expr* comprehension_expr);
 
@@ -480,7 +486,7 @@ class ComprehensionVisitor {
   std::optional<ProgramStepIndex> next_step_pos_;
   std::optional<ProgramStepIndex> cond_step_pos_;
   bool is_trivial_;
-  bool accu_init_extracted_;
+  AccuInitState accu_init_state_ = AccuInitState::kEager;
   size_t iter_slot_;
   size_t iter2_slot_;
   size_t accu_slot_;
@@ -1585,7 +1591,14 @@ class FlatExprVisitor : public cel::AstVisitor {
 
     record.subexpression = index;
 
-    record.visitor->MarkAccuInitExtracted();
+    const ProgramBuilder::Subexpression* subexpression =
+        program_builder_.GetExtractedSubexpression(index);
+    if (options_.enable_subexpression_inlining && subexpression != nullptr &&
+        subexpression->IsInlinable()) {
+      record.visitor->MarkAccuInitInlined();
+    } else {
+      record.visitor->MarkAccuInitExtracted();
+    }
 
     return absl::OkStatus();
   }
@@ -2215,8 +2228,19 @@ void ComprehensionVisitor::PostVisitArgTrivial(cel::ComprehensionArg arg_num,
       break;
     }
     case cel::ACCU_INIT: {
-      if (!accu_init_extracted_) {
-        visitor_->AddStep(ExpressionStep::MakeAssignSlotAndPopStep(accu_slot_));
+      switch (accu_init_state_) {
+        case AccuInitState::kEager:
+          visitor_->AddStep(
+              ExpressionStep::MakeAssignSlotAndPopStep(accu_slot_));
+          break;
+        case AccuInitState::kLazy:
+          // The slot might be reused: clear any stale value. This logic
+          // happens after the init was extracted in the subprogram mapped
+          // to the comprehension node ahead of the result body.
+          visitor_->AddStep(ExpressionStep::MakeClearSlotStep(accu_slot_));
+          break;
+        case AccuInitState::kInlined:
+          break;
       }
       break;
     }
